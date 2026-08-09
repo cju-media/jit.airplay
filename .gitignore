@@ -1,0 +1,13 @@
+# Build output
+build/
+.build/
+
+# macOS
+.DS_Store
+
+# Captured test data from prototyping (screenshots/audio dumps - not
+# source, and some contain personal desktop/device content that shouldn't
+# be committed).
+prototype/**/captures/
+prototype/**/captures-*/
+prototype/**/*.wav
