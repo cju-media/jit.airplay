@@ -343,7 +343,7 @@ public:
     MIN_RELATED { "jit.rtmp.receive~, jit.grab" };
 
     inlet<>  in_messages { this, "(anything) start / stop" };
-    outlet<> out_matrix  { this, "(jit_matrix) decoded video frame" };
+    outlet<> out_matrix  { this, "(jit_matrix) decoded video frame", "jit_matrix" };
     outlet<> out_audio   { this, "(multichannelsignal) decoded audio", "multichannelsignal" };
     outlet<> out_status  { this, "(anything) status / error messages" };
 
