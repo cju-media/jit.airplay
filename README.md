@@ -127,8 +127,16 @@ iCloud's file provider races with CMake's rapid directory create/rename/delete
 - it resolves the conflict by leaving empty duplicate directories behind
 (`CMakeFiles 2`, `jit 2.airplay`, and so on, several per build). iCloud skips
 anything whose name ends in `.nosync`, so the real build directory is named
-that way and the `build` symlink keeps the usual commands working. To wipe the
-build, remove `build.nosync` (removing `build` only deletes the symlink).
+that way and the `build` symlink keeps the usual commands working.
+
+**To wipe the build:** `rm -rf build.nosync && mkdir build.nosync` (not just
+`rm -rf build.nosync` on its own). `build` is a *tracked* symlink pointing at
+`build.nosync`, not something CMake generates, so deleting only the target
+leaves `build` dangling - and CMake's own directory bootstrap does not follow a
+dangling symlink to create what it points at (confirmed: this is a real macOS
+`mkdir`/CMake behavior, not a hypothetical), so the next `cmake -B build` fails
+with an unrelated-looking `pkgRedirects` error. Recreating the empty directory
+immediately keeps the symlink resolvable.
 
 Needs `libplist`, `openssl`, and `fdk-aac` from Homebrew (`brew install
 libplist openssl@3 fdk-aac`), plus **Go** (`brew install go`) for the send
