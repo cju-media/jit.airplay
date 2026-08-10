@@ -44,6 +44,26 @@ enum {
 	AIRPLAY_ERR_NOTREADY    = -5   // called out of order (e.g. push before setup)
 };
 
+// Asynchronous completion events, delivered through the status callback.
+//
+// Every operation that touches the network is asynchronous, because the only
+// caller is a Max external and Max's main thread must never block: an RTSP
+// round-trip freezes the UI even when it succeeds, and an unresponsive
+// receiver would wedge the whole application. The synchronous entry points
+// therefore only queue work and return immediately; the real outcome arrives
+// here.
+enum {
+	AIRPLAY_EVT_OPENED      = 100, // connected, /info fetched, capabilities known
+	AIRPLAY_EVT_OPEN_FAILED = 101,
+	AIRPLAY_EVT_PAIRED      = 102,
+	AIRPLAY_EVT_PAIR_FAILED = 103,
+	AIRPLAY_EVT_PIN_NEEDED  = 104, // pairing needs the receiver's onscreen code
+	AIRPLAY_EVT_PIN_SHOWN   = 105, // receiver is now displaying its code
+	AIRPLAY_EVT_STARTED     = 106, // FairPlay done, mirror session live
+	AIRPLAY_EVT_START_FAILED= 107,
+	AIRPLAY_EVT_ENDED       = 108  // stream stopped on its own (error or teardown)
+};
+
 // Status/log callback. `session` is the handle the event belongs to (0 for
 // global events). `message` is owned by the bridge and is only valid for the
 // duration of the call -- copy it if you need to keep it.
@@ -73,6 +93,90 @@ import (
 func main() {} // required for -buildmode=c-archive
 
 // ---------------------------------------------------------------------------
+// frameBuffer: a bounded byte queue whose writer never blocks.
+//
+// This replaces the io.Pipe the first version used, which deadlocked Max. An
+// io.Pipe is unbuffered: Write does not return until a reader has consumed the
+// bytes. Two things make that fatal here:
+//
+//   - StreamAudio deliberately waits for the first video frame before it reads
+//     anything, so any audio pushed before video is flowing blocks forever.
+//   - Video is pushed from Max's main thread while Jitter's global critical
+//     section is held, so a stalled consumer deadlocks the whole application.
+//
+// Dropping data is always the right answer for a live stream: a dropped audio
+// packet is a click, a dropped video chunk glitches until the next keyframe,
+// but a blocked write freezes Max. Read still blocks, which is what the
+// consuming goroutines want.
+// ---------------------------------------------------------------------------
+
+type frameBuffer struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	buf     []byte
+	max     int
+	closed  bool
+	dropped int64
+}
+
+func newFrameBuffer(max int) *frameBuffer {
+	fb := &frameBuffer{max: max}
+	fb.cond = sync.NewCond(&fb.mu)
+	return fb
+}
+
+// Push appends data, dropping it wholesale if that would exceed the cap.
+// Never blocks. Reports whether the data was accepted.
+func (fb *frameBuffer) Push(data []byte) bool {
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if fb.closed {
+		return false
+	}
+	// Drop the incoming chunk rather than a prefix of the buffer: truncating
+	// mid-stream would splice a partial NAL onto the next one, which corrupts
+	// the bitstream far more durably than losing one chunk outright.
+	if len(fb.buf)+len(data) > fb.max {
+		fb.dropped += int64(len(data))
+		return false
+	}
+	fb.buf = append(fb.buf, data...)
+	fb.cond.Signal()
+	return true
+}
+
+func (fb *frameBuffer) Read(p []byte) (int, error) {
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	for len(fb.buf) == 0 && !fb.closed {
+		fb.cond.Wait()
+	}
+	if len(fb.buf) == 0 && fb.closed {
+		return 0, io.EOF
+	}
+	n := copy(p, fb.buf)
+	fb.buf = fb.buf[n:]
+	return n, nil
+}
+
+func (fb *frameBuffer) Close() error {
+	fb.mu.Lock()
+	fb.closed = true
+	fb.buf = nil
+	fb.mu.Unlock()
+	fb.cond.Broadcast() // wake every blocked reader so they can unwind
+	return nil
+}
+
+func (fb *frameBuffer) takeDropped() int64 {
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	d := fb.dropped
+	fb.dropped = 0
+	return d
+}
+
+// ---------------------------------------------------------------------------
 // Session registry
 //
 // Handles are opaque int64s rather than pointers so the C++ side can hold them
@@ -93,16 +197,24 @@ type session struct {
 	started bool
 	closed  bool
 
-	// Video frames are handed to StreamFrames() through a pipe: StreamFrames
-	// only ever calls capture.Read(), so an in-process pipe is a complete
-	// substitute for doubletake's Linux-only GStreamer capture. This is the
-	// same technique the validation spike used.
-	videoWriter *io.PipeWriter
-	audioWriter *io.PipeWriter
+	// Frames reach StreamFrames()/StreamAudio() through these: both only ever
+	// call Read() on their capture, so a bounded in-process buffer is a
+	// complete substitute for doubletake's Linux-only GStreamer capture. This
+	// is the same substitution the validation spike used, but with a
+	// never-blocking writer -- see frameBuffer for why that matters.
+	video *frameBuffer
+	audio *frameBuffer
 
-	streamErr error
-	streamWG  sync.WaitGroup
+	streamWG sync.WaitGroup
 }
+
+// Cap the queues by what a stall can usefully absorb. Video is one second of a
+// generous bitrate; audio is a few hundred milliseconds, past which stale
+// samples are worse than silence.
+const (
+	videoBufferBytes = 4 << 20 // 4 MB
+	audioBufferBytes = 1 << 18 // 256 KB ~= 1.5s of 44.1k stereo S16
+)
 
 var (
 	registryMu sync.RWMutex
@@ -209,37 +321,25 @@ func AirPlayDiscover(timeoutMS C.int) *C.char {
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
-// AirPlayOpen connects to a receiver and fetches /info. Returns a session
-// handle (> 0) or a negative status code.
+// AirPlayOpen allocates a session and returns its handle (> 0). It performs no
+// I/O: nothing happens until AirPlayBeginOpen is called.
+//
+// The split exists to close a race. Events are routed to the caller by session
+// handle, so the caller must be able to register that handle *before* any
+// event can fire. If a single call both allocated the handle and started
+// connecting, a fast failure (an unresolvable host, say) could report
+// AIRPLAY_EVT_OPEN_FAILED before the caller had even seen the handle, and the
+// event would be silently dropped.
 //
 //export AirPlayOpen
 func AirPlayOpen(host *C.char, port C.int) C.longlong {
 	goHost := C.GoString(host)
 	ctx, cancel := context.WithCancel(context.Background())
 
-	client := airplay.NewAirPlayClient(goHost, int(port))
-
-	connectCtx, connectCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer connectCancel()
-	if err := client.Connect(connectCtx); err != nil {
-		cancel()
-		report(0, C.AIRPLAY_ERR_GENERIC, "connect %s:%d: %v", goHost, int(port), err)
-		return C.AIRPLAY_ERR_GENERIC
-	}
-
-	info, err := client.GetInfo()
-	if err != nil {
-		client.Close()
-		cancel()
-		report(0, C.AIRPLAY_ERR_GENERIC, "get /info from %s: %v", goHost, err)
-		return C.AIRPLAY_ERR_GENERIC
-	}
-
 	s := &session{
-		client: client,
+		client: airplay.NewAirPlayClient(goHost, int(port)),
 		ctx:    ctx,
 		cancel: cancel,
-		info:   info,
 		host:   goHost,
 		port:   int(port),
 	}
@@ -250,9 +350,49 @@ func AirPlayOpen(host *C.char, port C.int) C.longlong {
 	registry[h] = s
 	registryMu.Unlock()
 
-	report(h, C.AIRPLAY_OK, "connected to %s (%s), fairplay=%v pin=%v",
-		info.Name, info.Model, info.SupportsFairPlaySAP(), info.RequiresPINPairing())
 	return C.longlong(h)
+}
+
+// AirPlayBeginOpen starts connecting the session allocated by AirPlayOpen.
+// Returns immediately; the outcome arrives as AIRPLAY_EVT_OPENED or
+// AIRPLAY_EVT_OPEN_FAILED. Call only after registering the handle.
+//
+//export AirPlayBeginOpen
+func AirPlayBeginOpen(h C.longlong) C.int {
+	s, ok := lookup(h)
+	if !ok {
+		return C.AIRPLAY_ERR_BADHANDLE
+	}
+	goHost, port, ctx := s.host, s.port, s.ctx
+
+	go func() {
+		connectCtx, connectCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer connectCancel()
+
+		if err := s.client.Connect(connectCtx); err != nil {
+			report(int64(h), C.AIRPLAY_EVT_OPEN_FAILED, "connect %s:%d: %v", goHost, port, err)
+			return
+		}
+		// GetInfo takes no context, so bound it at the socket instead - without
+		// this a receiver that accepts the TCP connection and then goes quiet
+		// would leave this goroutine (and the session) stuck forever.
+		s.client.SetIODeadline(10 * time.Second)
+		info, err := s.client.GetInfo()
+		s.client.SetIODeadline(0)
+		if err != nil {
+			report(int64(h), C.AIRPLAY_EVT_OPEN_FAILED, "get /info from %s: %v", goHost, err)
+			return
+		}
+
+		s.mu.Lock()
+		s.info = info
+		s.mu.Unlock()
+
+		report(int64(h), C.AIRPLAY_EVT_OPENED, "connected to %s (%s), video=%v pin=%v",
+			info.Name, info.Model, info.SupportsScreenMirroring(), info.RequiresPINPairing())
+	}()
+
+	return C.AIRPLAY_OK
 }
 
 // AirPlayNeedsPIN reports whether the receiver requires onscreen-code pairing.
@@ -291,7 +431,7 @@ func AirPlaySupportsVideo(h C.longlong) C.int {
 }
 
 // AirPlayStartPINDisplay asks the receiver to show its onscreen pairing code.
-// The user then supplies that code to AirPlayPair.
+// Returns immediately; completion arrives as AIRPLAY_EVT_PIN_SHOWN.
 //
 //export AirPlayStartPINDisplay
 func AirPlayStartPINDisplay(h C.longlong) C.int {
@@ -299,21 +439,22 @@ func AirPlayStartPINDisplay(h C.longlong) C.int {
 	if !ok {
 		return C.AIRPLAY_ERR_BADHANDLE
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := s.client.StartPINDisplay(); err != nil {
-		report(int64(h), C.AIRPLAY_ERR_GENERIC, "pair-pin-start: %v", err)
-		return C.AIRPLAY_ERR_GENERIC
-	}
-	report(int64(h), C.AIRPLAY_OK, "pairing code displayed on receiver")
+	go func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.client.StartPINDisplay(); err != nil {
+			report(int64(h), C.AIRPLAY_EVT_PAIR_FAILED, "pair-pin-start: %v", err)
+			return
+		}
+		report(int64(h), C.AIRPLAY_EVT_PIN_SHOWN, "pairing code displayed on receiver")
+	}()
 	return C.AIRPLAY_OK
 }
 
 // AirPlayPair performs pairing. Pass an empty pin for transient (PIN-less)
-// pairing; receivers with device verification enabled will return
-// AIRPLAY_ERR_PINREQUIRED, at which point the caller should invoke
-// AirPlayStartPINDisplay, collect the code, and call this again.
+// pairing. Returns immediately; the outcome arrives as AIRPLAY_EVT_PAIRED,
+// AIRPLAY_EVT_PIN_NEEDED (call AirPlayStartPINDisplay, collect the code, and
+// call this again with it), or AIRPLAY_EVT_PAIR_FAILED.
 //
 //export AirPlayPair
 func AirPlayPair(h C.longlong, pin *C.char) C.int {
@@ -321,16 +462,20 @@ func AirPlayPair(h C.longlong, pin *C.char) C.int {
 	if !ok {
 		return C.AIRPLAY_ERR_BADHANDLE
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	goPin := C.GoString(pin)
-	if err := s.client.Pair(s.ctx, goPin); err != nil {
-		code := classify(err)
-		report(int64(h), code, "pair: %v", err)
-		return code
-	}
-	report(int64(h), C.AIRPLAY_OK, "pairing OK")
+	go func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.client.Pair(s.ctx, goPin); err != nil {
+			if errors.Is(err, airplay.ErrPINRequired) {
+				report(int64(h), C.AIRPLAY_EVT_PIN_NEEDED, "receiver requires its onscreen pairing code")
+				return
+			}
+			report(int64(h), C.AIRPLAY_EVT_PAIR_FAILED, "pair: %v", err)
+			return
+		}
+		report(int64(h), C.AIRPLAY_EVT_PAIRED, "pairing OK")
+	}()
 	return C.AIRPLAY_OK
 }
 
@@ -360,8 +505,9 @@ func AirPlayGetCredentials(h C.longlong) *C.char {
 }
 
 // AirPlayRestoreCredentials installs previously saved pairing credentials and
-// runs pair-verify against them, skipping the PIN flow. Returns AIRPLAY_OK on
-// success; on failure the caller should fall back to the normal PIN path.
+// runs pair-verify against them, skipping the PIN flow. Returns immediately;
+// the outcome arrives as AIRPLAY_EVT_PAIRED or AIRPLAY_EVT_PIN_NEEDED (on
+// failure, so the caller simply falls through to the normal PIN path).
 //
 //export AirPlayRestoreCredentials
 func AirPlayRestoreCredentials(h C.longlong, pairingID *C.char, seedHex *C.char) C.int {
@@ -369,33 +515,39 @@ func AirPlayRestoreCredentials(h C.longlong, pairingID *C.char, seedHex *C.char)
 	if !ok {
 		return C.AIRPLAY_ERR_BADHANDLE
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	goPairingID := C.GoString(pairingID)
+	goSeed := C.GoString(seedHex)
 
-	var seed []byte
-	if _, err := fmt.Sscanf(C.GoString(seedHex), "%x", &seed); err != nil || len(seed) != ed25519.SeedSize {
-		report(int64(h), C.AIRPLAY_ERR_GENERIC, "restore credentials: malformed key seed")
-		return C.AIRPLAY_ERR_GENERIC
-	}
+	go func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 
-	priv := ed25519.NewKeyFromSeed(seed)
-	s.client.PairingID = C.GoString(pairingID)
-	s.client.PairKeys = &airplay.PairKeys{
-		Ed25519Public:  priv.Public().(ed25519.PublicKey),
-		Ed25519Private: priv,
-	}
-
-	if err := s.client.PairVerify(s.ctx); err != nil {
-		report(int64(h), C.AIRPLAY_ERR_GENERIC, "pair-verify with saved credentials: %v", err)
-		return C.AIRPLAY_ERR_GENERIC
-	}
-	report(int64(h), C.AIRPLAY_OK, "paired from saved credentials")
+		var seed []byte
+		if _, err := fmt.Sscanf(goSeed, "%x", &seed); err != nil || len(seed) != ed25519.SeedSize {
+			report(int64(h), C.AIRPLAY_EVT_PIN_NEEDED, "saved credentials are malformed; pairing again")
+			return
+		}
+		priv := ed25519.NewKeyFromSeed(seed)
+		s.client.PairingID = goPairingID
+		s.client.PairKeys = &airplay.PairKeys{
+			Ed25519Public:  priv.Public().(ed25519.PublicKey),
+			Ed25519Private: priv,
+		}
+		if err := s.client.PairVerify(s.ctx); err != nil {
+			report(int64(h), C.AIRPLAY_EVT_PIN_NEEDED, "saved credentials rejected (%v); pairing again", err)
+			return
+		}
+		report(int64(h), C.AIRPLAY_EVT_PAIRED, "paired from saved credentials")
+	}()
 	return C.AIRPLAY_OK
 }
 
 // AirPlayStart runs the FairPlay SAP handshake, sets up the mirror session,
-// and starts the streaming goroutines. After this returns AIRPLAY_OK the
-// caller may push frames.
+// and starts the streaming goroutines. Returns immediately; wait for
+// AIRPLAY_EVT_STARTED before expecting pushed frames to go anywhere.
+//
+// Frames pushed before the session is live are dropped rather than queued, so
+// it is harmless (if wasteful) for the caller to start pushing straight away.
 //
 //export AirPlayStart
 func AirPlayStart(h C.longlong, fps C.int, bitrateKbps C.int, withAudio C.int) C.int {
@@ -403,74 +555,80 @@ func AirPlayStart(h C.longlong, fps C.int, bitrateKbps C.int, withAudio C.int) C
 	if !ok {
 		return C.AIRPLAY_ERR_BADHANDLE
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
-	if s.started {
-		return C.AIRPLAY_OK
-	}
-
-	if err := s.client.FairPlaySetup(s.ctx); err != nil {
-		code := classify(err)
-		report(int64(h), code, "fairplay setup: %v", err)
-		return code
-	}
-
-	// The video pipe must exist before SetupMirror: modern receivers start a
-	// ~30s deadline for first frame at SETUP time, so the streaming goroutine
-	// should be ready to write the moment setup returns.
-	videoReader, videoWriter := io.Pipe()
-	s.videoWriter = videoWriter
-
-	mirror, err := s.client.SetupMirror(s.ctx, airplay.StreamConfig{
-		FPS:     int(fps),
-		Bitrate: int(bitrateKbps),
-		NoAudio: withAudio == 0,
-	})
-	if err != nil {
-		videoWriter.Close()
-		s.videoWriter = nil
-		report(int64(h), C.AIRPLAY_ERR_GENERIC, "setup mirror: %v", err)
-		return C.AIRPLAY_ERR_GENERIC
-	}
-	s.mirror = mirror
-
-	capture := airplay.NewExternalCapture(videoReader)
-	s.streamWG.Add(1)
 	go func() {
-		defer s.streamWG.Done()
-		err := mirror.StreamFrames(s.ctx, capture, 0)
-		if err != nil && s.ctx.Err() == nil {
-			s.mu.Lock()
-			s.streamErr = err
+		s.mu.Lock()
+		if s.started || s.closed {
 			s.mu.Unlock()
-			report(int64(h), C.AIRPLAY_ERR_GENERIC, "video stream ended: %v", err)
+			return
 		}
-	}()
+		client, ctx := s.client, s.ctx
+		s.mu.Unlock()
 
-	if withAudio != 0 && mirror.HasAudio() {
-		audioReader, audioWriter := io.Pipe()
-		s.audioWriter = audioWriter
-		audioCapture := airplay.NewExternalAudioCapture(audioReader)
+		if err := client.FairPlaySetup(ctx); err != nil {
+			report(int64(h), C.AIRPLAY_EVT_START_FAILED, "fairplay setup: %v", err)
+			return
+		}
+
+		// Buffers must exist before SetupMirror: modern receivers start a ~30s
+		// first-frame deadline at SETUP time, so the streaming goroutines need
+		// somewhere to read from the moment setup returns.
+		video := newFrameBuffer(videoBufferBytes)
+		audio := newFrameBuffer(audioBufferBytes)
+
+		mirror, err := client.SetupMirror(ctx, airplay.StreamConfig{
+			FPS:     int(fps),
+			Bitrate: int(bitrateKbps),
+			NoAudio: withAudio == 0,
+		})
+		if err != nil {
+			video.Close()
+			audio.Close()
+			report(int64(h), C.AIRPLAY_EVT_START_FAILED, "setup mirror: %v", err)
+			return
+		}
+
+		s.mu.Lock()
+		s.mirror = mirror
+		s.video = video
+		s.audio = audio
+		s.started = true
+		s.mu.Unlock()
+
 		s.streamWG.Add(1)
 		go func() {
 			defer s.streamWG.Done()
-			err := mirror.StreamAudio(s.ctx, audioCapture, mirror.AudioStream())
-			if err != nil && s.ctx.Err() == nil {
-				report(int64(h), C.AIRPLAY_ERR_GENERIC, "audio stream ended: %v", err)
+			err := mirror.StreamFrames(ctx, airplay.NewExternalCapture(video), 0)
+			if err != nil && ctx.Err() == nil {
+				report(int64(h), C.AIRPLAY_EVT_ENDED, "video stream ended: %v", err)
 			}
 		}()
-	}
 
-	s.started = true
-	report(int64(h), C.AIRPLAY_OK, "streaming started (fps=%d, audio=%v)",
-		int(fps), withAudio != 0 && mirror.HasAudio())
+		hasAudio := withAudio != 0 && mirror.HasAudio()
+		if hasAudio {
+			s.streamWG.Add(1)
+			go func() {
+				defer s.streamWG.Done()
+				err := mirror.StreamAudio(ctx, airplay.NewExternalAudioCapture(audio), mirror.AudioStream())
+				if err != nil && ctx.Err() == nil {
+					report(int64(h), C.AIRPLAY_EVT_ENDED, "audio stream ended: %v", err)
+				}
+			}()
+		}
+
+		report(int64(h), C.AIRPLAY_EVT_STARTED, "streaming started (fps=%d, audio=%v)", int(fps), hasAudio)
+	}()
+
 	return C.AIRPLAY_OK
 }
 
 // AirPlayPushVideo hands one chunk of Annex-B H.264 to the encoder pipeline.
 // Chunks need not align to access-unit boundaries; doubletake's parser
-// reassembles them. Returns AIRPLAY_OK or a negative status.
+// reassembles them.
+//
+// Never blocks: if the session is not live yet, or the buffer is full because
+// the consumer stalled, the chunk is dropped. The caller is Max's main thread
+// holding Jitter's global lock, so blocking here would deadlock the host.
 //
 //export AirPlayPushVideo
 func AirPlayPushVideo(h C.longlong, data *C.char, length C.int) C.int {
@@ -479,28 +637,29 @@ func AirPlayPushVideo(h C.longlong, data *C.char, length C.int) C.int {
 		return C.AIRPLAY_ERR_BADHANDLE
 	}
 	s.mu.Lock()
-	w := s.videoWriter
-	started := s.started
-	closed := s.closed
+	fb := s.video
+	ready := s.started && !s.closed
 	s.mu.Unlock()
 
-	if closed || !started || w == nil {
+	if !ready || fb == nil {
 		return C.AIRPLAY_ERR_NOTREADY
 	}
 	if length <= 0 {
 		return C.AIRPLAY_OK
 	}
-
 	// C.GoBytes copies, so the caller's buffer is free to be reused on return.
-	if _, err := w.Write(C.GoBytes(unsafe.Pointer(data), length)); err != nil {
+	if !fb.Push(C.GoBytes(unsafe.Pointer(data), length)) {
 		return C.AIRPLAY_ERR_GENERIC
 	}
 	return C.AIRPLAY_OK
 }
 
 // AirPlayPushAudio hands interleaved stereo S16LE PCM at 44100 Hz to the audio
-// pipeline. The receiver's packet size is 352 frames (1408 bytes); callers may
-// write any length, as the reader blocks until a full packet is available.
+// pipeline. The consumer reads it 352 frames (1408 bytes) at a time.
+//
+// Never blocks, for the same reason as AirPlayPushVideo, and additionally
+// because StreamAudio does not read at all until the first video frame has
+// been sent -- an audio push before then would otherwise block forever.
 //
 //export AirPlayPushAudio
 func AirPlayPushAudio(h C.longlong, data *C.char, length C.int) C.int {
@@ -509,22 +668,57 @@ func AirPlayPushAudio(h C.longlong, data *C.char, length C.int) C.int {
 		return C.AIRPLAY_ERR_BADHANDLE
 	}
 	s.mu.Lock()
-	w := s.audioWriter
-	started := s.started
-	closed := s.closed
+	fb := s.audio
+	ready := s.started && !s.closed
 	s.mu.Unlock()
 
-	if closed || !started || w == nil {
+	if !ready || fb == nil {
 		return C.AIRPLAY_ERR_NOTREADY
 	}
 	if length <= 0 {
 		return C.AIRPLAY_OK
 	}
-
-	if _, err := w.Write(C.GoBytes(unsafe.Pointer(data), length)); err != nil {
+	if !fb.Push(C.GoBytes(unsafe.Pointer(data), length)) {
 		return C.AIRPLAY_ERR_GENERIC
 	}
 	return C.AIRPLAY_OK
+}
+
+// AirPlayTakeDroppedVideo returns the number of video bytes dropped since the
+// last call, and resets the counter. Non-zero means the consuming goroutine
+// could not keep up and frameBuffer discarded chunks -- which distinguishes
+// "the sender is behind" from "the source never produced the frames".
+//
+//export AirPlayTakeDroppedVideo
+func AirPlayTakeDroppedVideo(h C.longlong) C.longlong {
+	s, ok := lookup(h)
+	if !ok {
+		return 0
+	}
+	s.mu.Lock()
+	fb := s.video
+	s.mu.Unlock()
+	if fb == nil {
+		return 0
+	}
+	return C.longlong(fb.takeDropped())
+}
+
+// AirPlayTakeDroppedAudio is the audio counterpart of AirPlayTakeDroppedVideo.
+//
+//export AirPlayTakeDroppedAudio
+func AirPlayTakeDroppedAudio(h C.longlong) C.longlong {
+	s, ok := lookup(h)
+	if !ok {
+		return 0
+	}
+	s.mu.Lock()
+	fb := s.audio
+	s.mu.Unlock()
+	if fb == nil {
+		return 0
+	}
+	return C.longlong(fb.takeDropped())
 }
 
 // AirPlayClose tears down a session. Idempotent and safe to call from any
@@ -548,27 +742,37 @@ func AirPlayClose(h C.longlong) C.int {
 		return C.AIRPLAY_OK
 	}
 	s.closed = true
-	videoWriter, audioWriter := s.videoWriter, s.audioWriter
+	video, audio := s.video, s.audio
 	mirror, client, cancel := s.mirror, s.client, s.cancel
 	s.mu.Unlock()
 
-	// Close the pipes first so the streaming goroutines see EOF and unwind,
-	// then cancel the context, then tear down the session and socket.
-	if videoWriter != nil {
-		videoWriter.Close()
+	// Close the buffers and cancel the context synchronously: both are
+	// non-blocking, and doing them here guarantees that once this function
+	// returns, no further work can be queued against the session.
+	if video != nil {
+		video.Close()
 	}
-	if audioWriter != nil {
-		audioWriter.Close()
+	if audio != nil {
+		audio.Close()
 	}
 	if cancel != nil {
 		cancel()
 	}
-	s.streamWG.Wait()
-	if mirror != nil {
-		mirror.Close()
-	}
-	if client != nil {
-		client.Close()
-	}
+
+	// Everything that can block goes on a goroutine. Waiting for the streaming
+	// goroutines to unwind means waiting on socket writes that have no
+	// deadline, and this is called from Max's main thread -- including from
+	// the object's destructor, where a hang would freeze Max on patcher close.
+	// The session is already out of the registry, so late events from those
+	// goroutines find no listener and are dropped.
+	go func() {
+		s.streamWG.Wait()
+		if mirror != nil {
+			mirror.Close()
+		}
+		if client != nil {
+			client.Close()
+		}
+	}()
 	return C.AIRPLAY_OK
 }

@@ -16,7 +16,31 @@ package airplay
 // The validation spike used exactly this technique with an ffmpeg pipe; see
 // prototype/airplay-send-spike/FINDINGS.md.
 
-import "io"
+import (
+	"io"
+	"time"
+)
+
+// SetIODeadline bounds how long a blocking request on this client's socket may
+// take. LOCAL ADDITION -- not part of upstream doubletake.
+//
+// Needed because GetInfo() (and the other plain httpRequest callers) take no
+// context, so a receiver that completes the TCP handshake and then stops
+// responding would block its caller forever. Upstream runs inside a daemon
+// where that is survivable; here the caller is a Max external, where a stuck
+// goroutine leaks a session that can never be closed.
+//
+// Pass 0 to clear the deadline again.
+func (c *AirPlayClient) SetIODeadline(d time.Duration) {
+	if c == nil || c.conn == nil {
+		return
+	}
+	if d <= 0 {
+		_ = c.conn.SetDeadline(time.Time{})
+		return
+	}
+	_ = c.conn.SetDeadline(time.Now().Add(d))
+}
 
 // featureScreenMirroring is AirPlay feature bit 7. This is the bit that
 // actually distinguishes a receiver able to accept a *video* mirroring stream

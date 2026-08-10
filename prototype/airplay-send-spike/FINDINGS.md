@@ -170,22 +170,105 @@ clang -o bridge_smoke bridge_smoke.c ../../build-go/libairplaysend.a \
 Note the archive is ~14 MB; the linked binary is far smaller, but the Go
 runtime and its GC threads do end up inside the Max process.
 
+## Live testing in Max: five real bugs, and what they taught
+
+The object built and the protocol was proven, but nothing had run inside Max.
+Everything below was found there, in order, and every one of them was invisible
+to the standalone tests.
+
+**1. Max froze solid on `connect` (deadlock).** Two causes, both mine. `io.Pipe`
+is *unbuffered* -- `Write` blocks until a reader consumes -- and `StreamAudio`
+deliberately waits for the first video frame before reading anything, so any
+audio pushed beforehand blocked forever. Worse, video was pushed from Max's main
+thread while Jitter's global critical section was held, so a stalled consumer
+deadlocked the whole application. Separately, every bridge call did synchronous
+RTSP on the main thread, and `GetInfo()` had no timeout at all. Fixed by
+replacing the pipes with a bounded `frameBuffer` that **drops rather than
+blocks**, making every network operation asynchronous with results delivered
+through the status callback, and bounding I/O with socket deadlines. A live
+sender should never block its host: a dropped packet is a click, a blocked write
+is a hung application.
+
+Diagnostic note: `sample Max` showed the main thread parked in
+`jit_global_critical_enter` for every one of 2325 samples, with no other thread
+visibly holding it. The absence of an obvious holder is what pointed at a
+blocked cgo call rather than a Jitter-side lock inversion.
+
+**2. Audio never started unless DSP was already on at `start`.** Turning DSP on
+afterwards did nothing; the session had to be stopped and restarted. The
+receiver's buffered-audio stream is opened by `StreamAudio`'s initial clock
+announce and then expects samples to keep arriving -- with DSP off, nothing was
+ever pushed, so it starved immediately and never recovered. Fixed by making the
+audio path emit a **continuous** stream, padding with silence when MSP has
+produced nothing.
+
+**3. That fix introduced a periodic click.** The first version paced audio to an
+exact `steady_clock` target. But the samples come from the audio device's clock,
+a different oscillator: the two drift, and every few seconds the gap grew large
+enough to inject silence into an otherwise continuous stream. Fixed with a slack
+band -- silence only when the stream falls 250ms behind (genuine starvation), and
+a 500ms cap the other way so latency cannot creep. **When samples are flowing,
+the device clock is the authority.**
+
+**4. Choppy video with nothing being dropped.** This is the one worth
+remembering. `@perfstats 1` reported:
+
+```
+matrices in: 57.7/sec, frames encoded: 27.7/sec, frames sent: 27.7/sec | dropped: 0
+```
+
+Nothing lost at any stage, yet visibly choppy. The source ran at 57.7fps while
+`@fps 30` was declared, so the pacer accepted roughly every other matrix --
+~34.6ms spacing, an actual 27.7/sec, and irregular double-accepts. A rate
+**beating** against the target, not a rate being lost. Two fixes: the pacer now
+picks the matrix *nearest* each deadline rather than the first one past it, and
+`@fps` defaults to 60. Setting `@fps 60` against this 57.7fps source was
+"noticeably smoother" -- the decisive test.
+
+The object now warns on the console when the measured source rate exceeds `@fps`
+by more than 25%, deliberately *not* gated behind `@perfstats`: anyone hitting
+this has no reason to have turned diagnostics on, and the symptom gives no hint
+of the cause.
+
+**5. `jit.bfg` in the test patcher produced nothing.** It outputs 1-plane
+float32; this object requires 4-plane char (ARGB). Not a bug in the object, but
+it wasted a test cycle -- the patcher now uses `jit.movie`.
+
+Also worth recording: the per-frame ARGB->BGRA channel swap runs on Max's main
+thread for every frame. Moving it from a scalar loop to
+`vImagePermuteChannels_ARGB8888` took it to **0.43 ms/frame** at 720p, which
+also proved CPU was *not* the cause of the choppiness and let attention move to
+the rate mismatch that was.
+
+**Measurement is what made this tractable.** Four candidate causes for "drops
+frames" -- slow source, slow encoder, buffer overflow, network -- have four
+different fixes, and the per-stage counters distinguished them in one console
+line. Adding them before theorising would have been faster.
+
+## Status
+
+Working end-to-end in Max against a real Apple TV: video and audio both
+confirmed, audio clean, video smooth with `@fps` matched to the source rate.
+
 ## Not yet tested
 
-- **Audio.** The session negotiated `hasAudio=true`, but the spike ran with
-  `NoAudio: true`; no audio was actually sent. The sender-side audio path
-  (buffered stream, ChaCha key published via `shk`) is still unvalidated.
+- **Multi-instance.** Two `jit.airplay.send~` objects to the two Apple TVs
+  simultaneously. The bridge is written for it (one opaque session handle per
+  object, no shared mutable state beyond the registry), but it has not been run.
 - **Reconnect / long-running stability**, and what happens when the Apple TV
   drops the session or another sender takes it over.
-- **Credential persistence** across runs (the spike re-paired with a fresh PIN).
-- **VideoToolbox as the encoder.** The spike used `ffmpeg`/`libx264`; the real
-  external will encode from a Jitter matrix with VideoToolbox instead.
+- **Credential persistence across a Max restart.** Saving and same-session reuse
+  work; a cold start has not been checked.
+- **GL texture input.** The `jit_gl_texture` path and its hidden
+  `jit.gl.asyncread` helper are written but untested -- only `jit_matrix` has
+  been exercised.
+- **A/V sync** has not been measured, only observed as "looks right".
+- **Non-44.1kHz driver rates.** The resampler runs whenever Max is not at
+  44100Hz, but testing has not deliberately swept driver sample rates.
 
-## Next step
-
-Port the protocol layer to C++ for the Max external, using doubletake as the
-reference implementation and this spike as the known-good baseline to diff
-against when the port misbehaves. Structure per
-[`jit.decklink.send~`](https://github.com/CameronJohnston/jit.decklink)'s
-formatting, with `jit_matrix` + `jit_gl_texture` video input and MC audio in,
-mirroring how `jit.airplay.receive~` was built from the receive spike.
+One known design limitation: doubletake stamps each frame with an NTP time when
+VideoToolbox *finishes* encoding, not when the frame was captured, so variable
+encode latency becomes timing jitter at the receiver. It was not the cause of
+the choppiness (that was the rate mismatch above) and is not visibly a problem
+now, but it is the next thing to look at if sync issues appear. Fixing it means
+threading a capture timestamp through `mirror.go`'s `sendFrame`.

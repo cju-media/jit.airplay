@@ -1,11 +1,25 @@
 # jit.airplay
 
-A Max/MSP/Jitter external that receives an AirPlay mirroring stream (from an
-iPhone/iPad, or another Mac) as a `jit_matrix` + multichannel MSP audio
-signal. Multiple instances can run at once, each appearing as its own
-independent AirPlay target in the sender's picker - see
-[`prototype/airplay-spike/FINDINGS.md`](prototype/airplay-spike/FINDINGS.md)
-for proof this actually works with two simultaneous real devices.
+Two Max/MSP/Jitter externals for AirPlay screen mirroring, one in each
+direction:
+
+- **`jit.airplay.receive~`** - receives a mirroring stream (from an iPhone/iPad,
+  or another Mac) as a `jit_matrix` + multichannel MSP audio signal. Multiple
+  instances can run at once, each appearing as its own independent AirPlay
+  target in the sender's picker - see
+  [`prototype/airplay-spike/FINDINGS.md`](prototype/airplay-spike/FINDINGS.md)
+  for proof this works with two simultaneous real devices.
+- **`jit.airplay.send~`** - sends a `jit_matrix` (or GL texture) plus
+  multichannel MSP audio *to* a real AirPlay receiver, appearing to it as a
+  screen-mirroring sender. Confirmed against an Apple TV; see
+  [`prototype/airplay-send-spike/FINDINGS.md`](prototype/airplay-send-spike/FINDINGS.md).
+
+The two halves are not mirror images of each other. The vendored UxPlay `raop`
+library behind the receive side is receiver-only in a cryptographic sense: it
+answers FairPlay challenges from a hardcoded table and only ever *decrypts* the
+sender's wrapped AES key. A sender has to construct a valid challenge and *wrap*
+that key, which nothing in `playfair/` can do. The send side therefore comes
+from a different upstream project entirely - see below.
 
 ## How it works
 
@@ -61,6 +75,45 @@ receiver community (shairport, RPiPlay, UxPlay, ...) for over a decade.
 patch, each with a distinct `@name`. Each is a fully independent AirPlay
 target/connection/decoder.
 
+## Object: `jit.airplay.send~`
+
+Sends video + audio to a real AirPlay receiver (Apple TV etc.).
+
+**Inlets:** 1) `jit_matrix` / `jit_gl_texture` + messages, 2) multichannel
+signal (audio).
+
+**Attributes:**
+- `@fps <1-60>` - frame rate declared to the receiver, and the rate incoming
+  matrices are paced to (default 60). **Set this to match the rate your patch
+  actually delivers.** Pacing a faster source down to a lower rate beats against
+  it and looks choppy on the receiver even though nothing is being dropped; the
+  object warns on the console when it detects this.
+- `@bitrate <kbps>` - video bitrate (default 8000).
+- `@audio <0/1>` - send audio (default 1). Audio is ALAC at 44100Hz stereo;
+  other driver rates are resampled.
+- `@perfstats <0/1>` - print per-stage throughput every ~3s: matrices arriving,
+  frames encoded, frames sent, frames paced out, main-thread cost per frame, and
+  bytes dropped. Off by default.
+
+**Messages:** `discover` (list receivers out the left outlet, for a umenu),
+`connect`, `pair` / `pin <code>` (first-time pairing), `start`, `stop`,
+`forget` (discard saved credentials).
+
+**Outlets:** 1) device list for a `umenu`, 2) status messages.
+
+**Pairing:** Apple TVs require one-time onscreen-code pairing, so this is not
+fire-and-forget on first use: `connect`, then `pair` to make the TV show a code,
+then `pin <code>`. Credentials are saved per host, so only the first session
+needs a human reading a code off a screen.
+
+**Discovery** only lists video-capable receivers. This is feature bit 7, *not*
+FairPlay SAP (bit 25) - HomePods set bit 25 too, and, more trappingly, report
+the same non-zero `supportedFormats.screenStream` value as an Apple TV.
+
+[`patchers/jit.airplay.send-test.maxpat`](patchers/jit.airplay.send-test.maxpat)
+is a working example: `jit.movie` → `jit.matrix` → the object, an `mc.cycle~`
+tone into the audio inlet, and controls for the whole discover/pair/start flow.
+
 ## Build
 
 ```bash
@@ -69,8 +122,8 @@ cmake --build build
 ```
 
 Needs `libplist`, `openssl`, and `fdk-aac` from Homebrew (`brew install
-libplist openssl@3 fdk-aac`). Output lands at
-`build/externals/jit.airplay.receive~.mxo`.
+libplist openssl@3 fdk-aac`), plus **Go** (`brew install go`) for the send
+object's protocol bridge. Output lands in `build/externals/`.
 
 Copy or symlink into a Max package, e.g.:
 
@@ -88,7 +141,34 @@ minimal working example: `jit.airplay.receive~` → `jit.pwindow` (video) +
 `mc.dac~` (audio), with `start`/`stop` messages and a `print` on the status
 outlet.
 
-## Status
+## Status: `jit.airplay.send~`
+
+Working end-to-end in Max against a real Apple TV (AppleTV6,2, tvOS 26.6):
+discovery, pairing, video and audio all confirmed, audio clean, video smooth
+with `@fps` matched to the source rate.
+
+Five bugs were found only by running it inside Max, none of which the standalone
+protocol tests could have caught. Full write-up in
+[`prototype/airplay-send-spike/FINDINGS.md`](prototype/airplay-send-spike/FINDINGS.md);
+the two most transferable:
+
+- **A live sender must never block its host.** The bridge originally used
+  `io.Pipe` (whose writer blocks until a reader consumes) and made synchronous
+  RTSP calls on Max's main thread. Since video is pushed while Jitter's global
+  critical section is held, this deadlocked Max outright. Everything is now
+  asynchronous, and frame buffers **drop rather than block** - a dropped packet
+  is a click, a blocked write is a hung application.
+- **"Dropping frames" wasn't dropping any frames.** Per-stage counters showed
+  57.7 matrices/sec in, 27.7 encoded, 27.7 sent, zero dropped. The source ran at
+  57.7fps against `@fps 30`, so the pacer took every other matrix - a rate
+  *beating* against the target, not a rate being lost. Fixed by pacing to the
+  nearest deadline rather than the first frame past it, defaulting `@fps` to 60,
+  and warning when source and declared rates diverge.
+
+Still untested: multi-instance, reconnect, credential persistence across a Max
+restart, the `jit_gl_texture` input path, and A/V sync measurement.
+
+## Status: `jit.airplay.receive~`
 
 Working end-to-end in Max: connection, video (`jit.pwindow`), and audio all
 confirmed with a real device. See

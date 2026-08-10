@@ -73,6 +73,8 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
     "-framework VideoToolbox"
     "-framework CoreMedia"
     "-framework CoreVideo"
+    # vImage, for the per-frame ARGB->BGRA channel swap on the main thread.
+    "-framework Accelerate"
 )
 
 include(${MIN_API_DIR}/script/min-posttarget.cmake)

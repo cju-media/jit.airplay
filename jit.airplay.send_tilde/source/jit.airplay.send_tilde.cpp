@@ -40,6 +40,7 @@
 #include <VideoToolbox/VideoToolbox.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <Accelerate/Accelerate.h>   // vImage, for the ARGB->BGRA channel swap
 
 #include "c74_min.h"
 
@@ -50,6 +51,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -198,6 +200,36 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Counts events and, roughly every report_interval_sec, hands back a one-line
+// rate summary. Same idea as jit.decklink.send~'s rate_counter: make a
+// throughput problem directly measurable from the Max console instead of
+// guessed at. Each pipeline stage gets its own counter so a drop can be
+// attributed to the stage that actually lost it.
+// ---------------------------------------------------------------------------
+class rate_counter {
+public:
+    void tick(long n = 1) { m_count += n; }
+
+    // Returns a "<label>: N/sec" string (and resets) once the interval has
+    // elapsed, otherwise an empty string.
+    std::string maybe_report(const std::string& label, double interval = 3.0) {
+        auto now = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(now - m_last).count();
+        if (elapsed < interval)
+            return {};
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s: %.1f/sec", label.c_str(), m_count / elapsed);
+        m_count = 0;
+        m_last  = now;
+        return buf;
+    }
+
+private:
+    std::chrono::steady_clock::time_point m_last { std::chrono::steady_clock::now() };
+    long m_count { 0 };
+};
+
+// ---------------------------------------------------------------------------
 // Status mailbox: the bridge reports from Go goroutines, but Max outlets may
 // only be touched on the main thread. Same pattern as
 // jit.airplay.receive~'s status_mailbox.
@@ -322,14 +354,26 @@ public:
         description { "AirPlay control port on the receiver (7000 unless it says otherwise)." }
     };
 
-    attribute<int, threadsafe::no, limit::clamp> fps { this, "fps", 30,
+    attribute<int, threadsafe::no, limit::clamp> fps { this, "fps", 60,
         range { 1, 60 },
-        description { "Frame rate declared to the receiver and used to pace GL texture capture." }
+        description { "Frame rate declared to the receiver, and the rate incoming matrices are paced "
+                      "to. Set this to match the rate your patch actually delivers frames at: pacing "
+                      "a faster source down to a lower rate beats against it and looks choppy on the "
+                      "receiver even though no frames are being lost. The object warns on the console "
+                      "if the measured source rate is far from this value. Defaults to 60 because a "
+                      "typical Jitter render chain runs at or above it." }
     };
 
     attribute<int, threadsafe::no, limit::clamp> bitrate { this, "bitrate", 8000,
         range { 500, 50000 },
         description { "Target H.264 bitrate in kbps." }
+    };
+
+    attribute<bool> perfstats { this, "perfstats", false,
+        description { "Print throughput measurements to the console every ~3s: matrices arriving, "
+                      "frames encoded, frames sent, and any bytes dropped. Use this to tell whether "
+                      "dropped video is the source not keeping up, the encoder, or the sender "
+                      "falling behind. Off by default." }
     };
 
     attribute<bool> audio { this, "audio", true,
@@ -428,41 +472,24 @@ public:
             }
             close_session();
 
+            // Every bridge call below is asynchronous: it queues work and
+            // returns at once, with the outcome arriving on the status
+            // callback and being handled in drain_status(). Doing any of this
+            // synchronously froze Max solid - an RTSP round-trip on the main
+            // thread blocks the UI even when it succeeds, and a receiver that
+            // stops responding wedges the application permanently.
             std::string h = host.get().c_str();
             m_session = AirPlayOpen((char*)h.c_str(), port);
             if (m_session <= 0) {
-                cerr << "could not connect to '" << h << "'." << endl;
+                cerr << "could not allocate a session for '" << h << "'." << endl;
                 m_session = 0;
                 return {};
             }
+            // Register before beginning, so no event can fire against a handle
+            // we aren't listening for yet - see AirPlayOpen's own note.
             register_session();
-
-            if (AirPlaySupportsVideo(m_session) != 1) {
-                cerr << "'" << h << "' cannot receive video (it is an audio-only AirPlay device)." << endl;
-                close_session();
-                return {};
-            }
-
-            // Try saved credentials before asking anyone to read a code off a TV.
-            std::string pairing_id, seed;
-            if (load_credentials(h, pairing_id, seed)
-                && AirPlayRestoreCredentials(m_session, (char*)pairing_id.c_str(), (char*)seed.c_str()) == AIRPLAY_OK) {
-                m_paired = true;
-                out_status.send("paired", 1);
-                return {};
-            }
-
-            if (AirPlayNeedsPIN(m_session) == 1) {
-                out_status.send("pin_required", 1);
-                cout << "this receiver needs pairing - send 'pair' to show its code, then 'pin <code>'." << endl;
-                return {};
-            }
-
-            if (AirPlayPair(m_session, (char*)"") == AIRPLAY_OK) {
-                m_paired = true;
-                save_credentials(h);
-                out_status.send("paired", 1);
-            }
+            AirPlayBeginOpen(m_session);
+            cout << "connecting to '" << h << "'..." << endl;
             return {};
         }
     };
@@ -472,8 +499,7 @@ public:
         MIN_FUNCTION {
             if (!require_session())
                 return {};
-            if (AirPlayStartPINDisplay(m_session) == AIRPLAY_OK)
-                out_status.send("pin_required", 1);
+            AirPlayStartPINDisplay(m_session);   // reports AIRPLAY_EVT_PIN_SHOWN
             return {};
         }
     };
@@ -493,16 +519,9 @@ public:
                              ? std::to_string((int)args[0])
                              : std::string(symbol(args[0]).c_str());
 
-            int rc = AirPlayPair(m_session, (char*)code.c_str());
-            if (rc != AIRPLAY_OK) {
-                cerr << "pairing failed with code '" << code << "' - codes expire, so send 'pair' for a fresh one." << endl;
-                out_status.send("paired", 0);
-                return {};
-            }
-            m_paired = true;
-            save_credentials(host.get().c_str());
-            out_status.send("paired", 1);
-            cout << "paired - credentials saved, future sessions will skip this step." << endl;
+            // Asynchronous; the result arrives as AIRPLAY_EVT_PAIRED or
+            // AIRPLAY_EVT_PAIR_FAILED and is handled in drain_status().
+            AirPlayPair(m_session, (char*)code.c_str());
             return {};
         }
     };
@@ -534,15 +553,14 @@ public:
             if (m_streaming)
                 return {};
 
-            int rc = AirPlayStart(m_session, fps, bitrate, audio ? 1 : 0);
-            if (rc != AIRPLAY_OK) {
-                cerr << "could not start streaming (status " << rc << ")." << endl;
-                return {};
-            }
-            m_streaming = true;
             m_resampler.configure(samplerate() > 0 ? samplerate() : kAudioSampleRate,
                                   kAudioSampleRate, kAudioChannels);
-            out_status.send("streaming", 1);
+            // Asynchronous: FairPlay + SETUP is a multi-second exchange and
+            // must not run on Max's main thread. m_streaming is set when
+            // AIRPLAY_EVT_STARTED arrives; until then pushed frames are
+            // dropped by the bridge, which is harmless.
+            AirPlayStart(m_session, fps, bitrate, audio ? 1 : 0);
+            cout << "starting stream..." << endl;
             return {};
         }
     };
@@ -672,15 +690,89 @@ private:
         m_streaming = false;
     }
 
+    // Runs on Max's main thread (via the queue<>), so it is safe to call both
+    // Max APIs and bridge functions from here. This is where the object's
+    // connection state machine actually lives: every asynchronous bridge
+    // operation reports back through these events.
     void drain_status() {
         int code;
         std::string message;
         while (m_mailbox.take(code, message)) {
-            if (code == AIRPLAY_OK)
-                cout << message << endl;
-            else
-                cerr << message << endl;
-            out_status.send("status", code, symbol(message));
+            switch (code) {
+                case AIRPLAY_EVT_OPENED: {
+                    cout << message << endl;
+                    if (AirPlaySupportsVideo(m_session) != 1) {
+                        cerr << "'" << host.get().c_str()
+                             << "' cannot receive video (it is an audio-only AirPlay device)." << endl;
+                        close_session();
+                        break;
+                    }
+                    // Prefer saved credentials over making someone read a code
+                    // off a TV; a failure there reports PIN_NEEDED, so the
+                    // normal pairing path picks up automatically.
+                    std::string pairing_id, seed;
+                    if (load_credentials(host.get().c_str(), pairing_id, seed)) {
+                        AirPlayRestoreCredentials(m_session, (char*)pairing_id.c_str(), (char*)seed.c_str());
+                    }
+                    else {
+                        AirPlayPair(m_session, (char*)"");
+                    }
+                    break;
+                }
+                case AIRPLAY_EVT_OPEN_FAILED:
+                    cerr << message << endl;
+                    close_session();
+                    out_status.send("connected", 0);
+                    break;
+
+                case AIRPLAY_EVT_PIN_NEEDED:
+                    cout << "this receiver needs pairing - send 'pair' to show its code, then 'pin <code>'." << endl;
+                    out_status.send("pin_required", 1);
+                    break;
+
+                case AIRPLAY_EVT_PIN_SHOWN:
+                    cout << message << endl;
+                    out_status.send("pin_required", 1);
+                    break;
+
+                case AIRPLAY_EVT_PAIRED:
+                    m_paired = true;
+                    save_credentials(host.get().c_str());
+                    cout << "paired - credentials saved, future sessions will skip this step." << endl;
+                    out_status.send("paired", 1);
+                    break;
+
+                case AIRPLAY_EVT_PAIR_FAILED:
+                    cerr << message << " (codes expire quickly - send 'pair' for a fresh one)" << endl;
+                    out_status.send("paired", 0);
+                    break;
+
+                case AIRPLAY_EVT_STARTED:
+                    m_streaming = true;
+                    cout << message << endl;
+                    out_status.send("streaming", 1);
+                    break;
+
+                case AIRPLAY_EVT_START_FAILED:
+                    m_streaming = false;
+                    cerr << message << endl;
+                    out_status.send("streaming", 0);
+                    break;
+
+                case AIRPLAY_EVT_ENDED:
+                    m_streaming = false;
+                    cwarn << message << endl;
+                    out_status.send("streaming", 0);
+                    break;
+
+                default:
+                    if (code == AIRPLAY_OK)
+                        cout << message << endl;
+                    else
+                        cerr << message << endl;
+                    out_status.send("status", code, symbol(message));
+                    break;
+            }
         }
     }
 
@@ -849,8 +941,10 @@ private:
                 append_annexb(annexb, (const uint8_t*)data, total);
         }
 
-        if (!annexb.empty() && m_session > 0 && m_streaming)
+        if (!annexb.empty() && m_session > 0 && m_streaming) {
             AirPlayPushVideo(m_session, (char*)annexb.data(), (int)annexb.size());
+            m_rate_sent.tick();
+        }
     }
 
     bool ensure_encoder(long width, long height) {
@@ -948,6 +1042,7 @@ private:
     }
 
     void encode_and_send(const c74::max::t_jit_matrix_info& info, unsigned char* data) {
+        m_rate_in.tick();
         if (!m_streaming || m_session <= 0)
             return;
 
@@ -964,6 +1059,59 @@ private:
         if (!ensure_encoder(width, height) || !ensure_pixel_pool(width, height))
             return;
 
+        // Pace to the declared frame rate.
+        //
+        // A Jitter source hands us matrices at whatever rate the patch runs at,
+        // which is not the rate negotiated with the receiver: measured 57/sec
+        // against @fps 30. Encoding all of them is actively harmful, not merely
+        // wasteful -- the receiver negotiated 30fps and re-times a stream
+        // arriving at nearly double that, which is what "drops frames often"
+        // actually was. (Nothing was being dropped anywhere in this object; the
+        // perfstats counters showed every stage matched.)
+        //
+        // Deadlines accumulate rather than being set relative to now, so the
+        // average rate holds instead of drifting by one frame's processing time
+        // per frame; a stall resynchronises rather than trying to catch up.
+        auto now = std::chrono::steady_clock::now();
+        auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(1.0 / std::max(1, (int)fps)));
+
+        if (!m_video_clock_running) {
+            m_video_clock_running = true;
+            m_video_t0            = now;
+            m_next_frame_due      = now;
+            m_last_matrix_time    = now;
+            m_src_interval        = interval;
+        }
+        else {
+            // Track the source's own cadence with a light IIR average, so the
+            // pacer can reason about where the *next* matrix will land.
+            auto gap = now - m_last_matrix_time;
+            m_last_matrix_time = now;
+            if (gap > std::chrono::steady_clock::duration::zero())
+                m_src_interval = (m_src_interval * 7 + gap) / 8;
+        }
+
+        // Accept the matrix NEAREST each deadline, not merely the first one
+        // past it.
+        //
+        // Taking the first frame past the deadline quantises every send to a
+        // source-frame boundary and beats against the target rate: a 57.7/sec
+        // source paced to 30 accepted every other matrix, giving ~34.6ms
+        // spacing and an actual 27.7/sec, with the occasional double-accept
+        // making the spacing irregular. Judging against the deadline minus half
+        // a source interval picks whichever matrix is closest in time, which
+        // both hits the target rate and keeps spacing even.
+        if (now + m_src_interval / 2 < m_next_frame_due) {
+            m_rate_paced_out.tick();
+            return;
+        }
+        m_next_frame_due += interval;
+        if (m_next_frame_due < now)
+            m_next_frame_due = now + interval;
+
+        auto work_t0 = std::chrono::steady_clock::now();
+
         CVPixelBufferRef pb = nullptr;
         if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, m_pixel_pool, &pb) != kCVReturnSuccess || !pb)
             return;
@@ -973,25 +1121,94 @@ private:
         size_t dst_stride = CVPixelBufferGetBytesPerRow(pb);
         long   src_stride = info.dimstride[1];
 
-        for (long y = 0; y < height; ++y) {
-            const uint8_t* src = data + y * src_stride;
-            uint8_t*       dst = dst_base + (size_t)y * dst_stride;
-            for (long x = 0; x < width; ++x) {
-                const uint8_t* s = src + x * 4;
-                uint8_t*       d = dst + x * 4;
-                // Jitter 4-plane char is ARGB (plane 0 = alpha);
-                // kCVPixelFormatType_32BGRA wants B,G,R,A byte order.
-                d[0] = s[3]; // B
-                d[1] = s[2]; // G
-                d[2] = s[1]; // R
-                d[3] = s[0]; // A
-            }
-        }
+        // Jitter 4-plane char is ARGB (plane 0 = alpha); kCVPixelFormatType_32BGRA
+        // wants B,G,R,A - so byte i of the destination takes byte 3-i of the
+        // source. Handed to vImage rather than a scalar loop: this runs on Max's
+        // main thread for every frame (921,600 pixels at 720p), where it competes
+        // directly with the rest of the patch, and vImage does it with SIMD.
+        const uint8_t permute[4] = { 3, 2, 1, 0 };
+        vImage_Buffer src_buf { (void*)data,     (vImagePixelCount)height,
+                                (vImagePixelCount)width, (size_t)src_stride };
+        vImage_Buffer dst_buf { (void*)dst_base, (vImagePixelCount)height,
+                                (vImagePixelCount)width, dst_stride };
+        vImagePermuteChannels_ARGB8888(&src_buf, &dst_buf, permute, kvImageNoFlags);
+
         CVPixelBufferUnlockBaseAddress(pb, 0);
 
-        CMTime pts = CMTimeMake(m_frame_index++, fps);
+        // Timestamp from the real elapsed time, not a frame counter scaled by
+        // the nominal fps. A counter assumes frames are produced at exactly
+        // @fps; when the source jitters (and a Jitter patch always does) that
+        // assumption feeds VideoToolbox a timeline that diverges from reality.
+        // 90kHz is the usual timescale for H.264 timing.
+        CMTime pts = CMTimeMakeWithSeconds(
+            std::chrono::duration<double>(now - m_video_t0).count(), 90000);
+        ++m_frame_index;
         VTCompressionSessionEncodeFrame(m_encoder, pb, pts, kCMTimeInvalid, nullptr, nullptr, nullptr);
         CVPixelBufferRelease(pb);
+        m_rate_encoded.tick();
+
+        // How long this frame occupied Max's main thread. If this approaches
+        // the frame interval the patch itself will stutter, regardless of what
+        // reaches the receiver.
+        m_work_ms_total += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - work_t0).count();
+        ++m_work_samples;
+    }
+
+    // A source running well above the declared rate is the most likely cause of
+    // choppy playback when every counter otherwise looks perfect -- no frames
+    // dropped, no encoder backlog, just a rate that beats against the target.
+    // It cost a long debugging session to find, and it is invisible unless you
+    // happen to compare two numbers, so the object says it out loud. Not gated
+    // behind @perfstats: someone hitting this problem has no reason to have
+    // turned diagnostics on.
+    void check_rate_mismatch() {
+        if (m_warned_rate_mismatch || !m_streaming)
+            return;
+        if (m_src_interval <= std::chrono::steady_clock::duration::zero())
+            return;
+        double src_fps = 1.0 / std::chrono::duration<double>(m_src_interval).count();
+        if (src_fps > fps * 1.25) {
+            cwarn << "source is delivering ~" << (int)(src_fps + 0.5) << " matrices/sec but @fps is "
+                  << (int)fps << "; pacing a faster source down to that beats against it and looks "
+                  << "choppy on the receiver even though no frames are being dropped. Set @fps to "
+                  << "match the source (before 'start'), or slow the source down." << endl;
+            m_warned_rate_mismatch = true;
+        }
+    }
+
+    // Driven by the audio timer rather than the video path. Reporting from
+    // inside encode_and_send() would have printed nothing at all in the very
+    // case worth diagnosing -- a source that has stopped delivering matrices --
+    // because the reporting code only ran when a frame arrived. The timer runs
+    // regardless, so "matrices in: 0.0/sec" is now something the console can
+    // actually say.
+    void report_perfstats() {
+        if (!perfstats)
+            return;
+        std::string a = m_rate_in.maybe_report("matrices in");
+        if (a.empty())
+            return;   // all counters share one interval; report them together
+        std::string b = m_rate_encoded.maybe_report("frames encoded");
+        std::string c = m_rate_sent.maybe_report("frames sent");
+        // Expected to be non-zero whenever the patch runs faster than @fps:
+        // this is the pacing working, not frames being lost.
+        std::string d = m_rate_paced_out.maybe_report("paced out (source faster than @fps)");
+
+        long long dropped_v = (m_session > 0) ? AirPlayTakeDroppedVideo(m_session) : 0;
+        long long dropped_a = (m_session > 0) ? AirPlayTakeDroppedAudio(m_session) : 0;
+
+        double avg_ms = (m_work_samples > 0) ? (m_work_ms_total / m_work_samples) : 0.0;
+        m_work_ms_total = 0.0;
+        m_work_samples  = 0;
+
+        char ms[64];
+        snprintf(ms, sizeof(ms), "%.2f ms/frame on main thread", avg_ms);
+
+        cout << a << ", " << b << ", " << c << ", " << d
+             << " | " << ms
+             << " | dropped: " << dropped_v << " video bytes, "
+             << dropped_a << " audio bytes" << endl;
     }
 
     // -----------------------------------------------------------------
@@ -1070,13 +1287,40 @@ private:
     // Audio drain (scheduler thread)
     // -----------------------------------------------------------------
 
+    // Produces a CONTINUOUS 44100Hz stream, padding with silence whenever the
+    // MSP side hasn't supplied enough samples.
+    //
+    // Pushing only what happens to be available does not work. The receiver's
+    // buffered-audio stream is started by StreamAudio's initial clock announce
+    // and then expects samples to keep arriving:
+    //
+    //  - If DSP is off when 'start' runs, nothing is ever pushed, the stream
+    //    starves immediately, and turning DSP on later never revives it -- the
+    //    session has to be stopped and restarted. That was a real, reproducible
+    //    bug.
+    //  - Every transient underrun (an irregular timer tick, a resampler
+    //    boundary) leaves a hole in the timeline, heard as a periodic click.
+    //
+    // Silence is always a better answer than a gap, so the output is paced off
+    // a wall clock and topped up as needed.
     void flush_audio() {
-        if (!m_streaming || !audio || m_session <= 0)
+        if (!m_streaming || !audio || m_session <= 0) {
+            m_audio_clock_running = false;
             return;
+        }
 
         m_resampler.configure(samplerate() > 0 ? samplerate() : kAudioSampleRate,
                               kAudioSampleRate, kAudioChannels);
 
+        auto now = std::chrono::steady_clock::now();
+        if (!m_audio_clock_running) {
+            m_audio_clock_running = true;
+            m_audio_t0            = now;
+            m_audio_frames_sent   = 0;
+            m_pcm_bytes.clear();
+        }
+
+        // Drain whatever MSP has produced since the last tick.
         constexpr int kChunkFrames = 2048;
         thread_local std::vector<float> chunk;
         chunk.resize((size_t)kChunkFrames * kAudioChannels);
@@ -1085,9 +1329,8 @@ private:
         while ((got = m_ring.read(chunk.data(), kChunkFrames, kAudioChannels)) > 0) {
             m_resampled.clear();
             m_resampler.process(chunk.data(), got, m_resampled);
-
             for (float s : m_resampled) {
-                float c = std::max(-1.0f, std::min(1.0f, s));
+                float   c = std::max(-1.0f, std::min(1.0f, s));
                 int16_t v = (int16_t)(c * 32767.0f);
                 m_pcm_bytes.push_back((uint8_t)(v & 0xFF));
                 m_pcm_bytes.push_back((uint8_t)((v >> 8) & 0xFF));
@@ -1096,16 +1339,67 @@ private:
                 break;
         }
 
-        // The bridge's reader blocks until a whole 1408-byte packet is
-        // available, so only hand over complete packets and keep the remainder.
+        // Top up ONLY on genuine starvation, never to chase an exact wall-clock
+        // position.
+        //
+        // The samples come from the audio device's clock; steady_clock is a
+        // different oscillator. Padding to hit an exact wall-clock target makes
+        // the two drift apart, and every few seconds the difference grows big
+        // enough to insert silence into a perfectly continuous stream -- an
+        // audible click at a regular interval, which is exactly what the first
+        // version of this did. When samples are flowing, the device clock is
+        // the authority and this function must not second-guess it.
+        //
+        // So: allow a generous slack band, and only synthesise silence when the
+        // stream falls outside it, which in practice means MSP has genuinely
+        // stopped (DSP off, or the patch disconnected).
+        constexpr size_t    kBytesPerFrame = kAudioChannels * 2; // stereo S16
+        constexpr long long kStarveFrames  = kAudioSampleRate / 4; // 250ms behind
+        constexpr long long kLatencyCap    = kAudioSampleRate / 2; // 500ms ahead
+
+        double    elapsed = std::chrono::duration<double>(now - m_audio_t0).count();
+        long long target  = (long long)(elapsed * kAudioSampleRate);
+        long long have    = m_audio_frames_sent + (long long)(m_pcm_bytes.size() / kBytesPerFrame);
+
+        if (target - have > kStarveFrames) {
+            long long pad = target - have;
+            // Cap the top-up so a long stall can't synthesise an unbounded
+            // block of silence in one tick.
+            if (pad > kAudioSampleRate)
+                pad = kAudioSampleRate;
+            m_pcm_bytes.insert(m_pcm_bytes.end(), (size_t)pad * kBytesPerFrame, 0);
+            m_audio_padded_frames += pad;
+        }
+        else if (have - target > kLatencyCap) {
+            // The opposite drift: MSP is outrunning the wall clock, so the
+            // pending queue grows and so does latency. Drop the oldest backlog
+            // rather than let A/V sync slide indefinitely.
+            size_t excess = (size_t)(have - target - kLatencyCap) * kBytesPerFrame;
+            excess = std::min(excess, m_pcm_bytes.size());
+            m_pcm_bytes.erase(m_pcm_bytes.begin(), m_pcm_bytes.begin() + excess);
+            m_audio_frames_sent += (long long)(excess / kBytesPerFrame);
+        }
+
+        // The consumer reads whole 352-frame packets, so hand over complete
+        // packets only and keep the remainder for next time.
         size_t whole = (m_pcm_bytes.size() / kAudioPacketBytes) * kAudioPacketBytes;
         if (whole > 0) {
             AirPlayPushAudio(m_session, (char*)m_pcm_bytes.data(), (int)whole);
             m_pcm_bytes.erase(m_pcm_bytes.begin(), m_pcm_bytes.begin() + whole);
+            m_audio_frames_sent += (long long)(whole / kBytesPerFrame);
         }
 
         if (long dropped = m_ring.take_overflows())
             cwarn << "audio ring overflowed (" << dropped << " frames dropped)." << endl;
+
+        if (perfstats && m_audio_padded_frames > 0) {
+            std::string r = m_rate_audio_pad.maybe_report("audio silence-padded frames", 3.0);
+            m_rate_audio_pad.tick(m_audio_padded_frames);
+            m_audio_padded_frames = 0;
+            if (!r.empty())
+                cout << r << " (non-zero while DSP is off is expected; "
+                     << "sustained non-zero while playing means MSP is underfeeding)" << endl;
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1138,13 +1432,42 @@ private:
     status_mailbox           m_mailbox;
     std::unique_ptr<queue<>> m_status_queue_ptr;
 
+    // One counter per pipeline stage, so a shortfall can be attributed:
+    // matrices in > frames encoded means the encoder is the bottleneck;
+    // frames encoded > frames sent means VideoToolbox is dropping; a low
+    // matrices-in rate means the source never produced them.
+    rate_counter m_rate_in;
+    rate_counter m_rate_encoded;
+    rate_counter m_rate_sent;
+    rate_counter m_rate_audio_pad;
+    rate_counter m_rate_paced_out;
+
+    // Video pacing to the declared @fps - see encode_and_send().
+    bool                                  m_video_clock_running { false };
+    std::chrono::steady_clock::time_point m_video_t0;
+    std::chrono::steady_clock::time_point m_next_frame_due;
+    std::chrono::steady_clock::time_point m_last_matrix_time;
+    std::chrono::steady_clock::duration   m_src_interval {};
+
+    double m_work_ms_total { 0.0 };
+    long   m_work_samples  { 0 };
+
+    // Wall-clock pacing for the audio timeline - see flush_audio().
+    bool                                  m_audio_clock_running { false };
+    std::chrono::steady_clock::time_point m_audio_t0;
+    long long                             m_audio_frames_sent   { 0 };
+    long long                             m_audio_padded_frames { 0 };
+
     bool m_warned_type   { false };
     bool m_warned_dims   { false };
     bool m_warned_planes { false };
     bool m_warned_odd    { false };
+    bool m_warned_rate_mismatch { false };
 
     timer<> m_audio_timer { this, MIN_FUNCTION {
         flush_audio();
+        check_rate_mismatch();
+        report_perfstats();   // runs even when no video is arriving - see the note there
         m_audio_timer.delay(10.0);
         return {};
     }};
