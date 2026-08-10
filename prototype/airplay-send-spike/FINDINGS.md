@@ -162,8 +162,10 @@ object's. Confirmed working against Bedroom (3): 1,325,141 bytes of H.264
 pushed over ~20s, test pattern visible on the TV, clean teardown with no hang.
 
 ```
-clang -o bridge_smoke bridge_smoke.c ../../build-go/libairplaysend.a \
-      -I../../build-go -framework CoreFoundation -framework Security -lresolv
+clang -o bridge_smoke bridge_smoke.c \
+      ../../build/jit.airplay.send_tilde/go/libairplaysend.a \
+      -I../../build/jit.airplay.send_tilde/go \
+      -framework CoreFoundation -framework Security -lresolv
 ./bridge_smoke Bedroom-3.local [pin]
 ```
 
