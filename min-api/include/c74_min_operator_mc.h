@@ -79,7 +79,22 @@ class mc_operator : public mc_operator_base
     vector<std::pair<int, attribute_base*>> m_attributes_mapped_to_inlets;
 };
 
-template <class min_class_type, enable_if_mc_operator<min_class_type> = 0>
-void min_dsp64_attrmap(minwrap<min_class_type>* self, const short* count) {}
+// LOCAL PATCH (jit.airplay): there used to be a `min_dsp64_attrmap` overload
+// here constrained on `enable_if_mc_operator`. It is removed because any class
+// that is both mc-capable AND a vector_operator/sample_operator -- which is the
+// only way mc_operator is actually usable, since mc_operator_base alone carries
+// no perform callback -- makes that overload and the vector_operator one
+// simultaneously viable. That is an ambiguous call and fails to compile, which
+// is exactly what jit.airplay.send~ hit (it inherits vector_operator<> for the
+// perform routine and mc_operator_base to enable Z_MC_INLETS on the audio
+// inlet). The vector_operator/sample_operator overloads are empty no-ops
+// anyway, so dropping this one changes no behavior.
+//
+// jit.decklink's copy of min-api carries the identical patch for the identical
+// reason. Re-apply this when updating min-api.
+//
+// Related: prefer inheriting `mc_operator_base` directly (not `mc_operator<>`)
+// alongside `vector_operator<>`, to avoid a further ambiguity on the duplicate
+// `samplerate()`/`vector_size()` members.
 
 } // namespace c74::min

@@ -14,3 +14,4 @@ endif()
 project(jit-airplay NONE)
 
 add_subdirectory(jit.airplay.receive_tilde)
+add_subdirectory(jit.airplay.send_tilde)

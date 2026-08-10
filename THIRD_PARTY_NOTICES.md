@@ -47,6 +47,41 @@ whole:
 - **`llhttp/`** — MIT License, Copyright Fedor Indutny 2018
   (`llhttp/LICENSE-MIT`).
 
+## doubletake (sender direction, `jit.airplay.send~`)
+
+The *receive* direction above is only half the project. The **sender** side
+(`jit.airplay.send~`) cannot be built from the vendored UxPlay code: that code
+is receiver-only in a cryptographic sense, not merely an architectural one. A
+receiver's FairPlay replies are a hardcoded table and it only ever *decrypts*
+the sender's `ekey` (`playfair_decrypt()`); a sender must instead construct a
+valid m1/m3 exchange and *wrap* the key. Nothing in `playfair/` runs in that
+direction.
+
+That missing half comes from
+[omarroth/doubletake](https://github.com/omarroth/doubletake), an AirPlay 2
+mirroring **sender** written in Go, which implements client-side FairPlay SAP
+(`internal/airplay/fpsap.go`, `fpsap_tables.go`, `fairplay_sap.go`,
+`fairplay_message.go`) along with SRP-6a PIN pairing and the mirror
+packetization:
+
+> **GNU Lesser General Public License v3.0 (or later)** for current versions;
+> **GNU General Public License v3.0 (or later)** for v0.3.2 and earlier.
+
+A C++ port of that protocol layer into `jit.airplay.send~` is a **derivative
+work** of doubletake and carries its LGPL-3.0 terms — including LGPL §4's
+requirement that users be able to relink the combined work against a modified
+version of the library, which is awkward for a statically-linked Max external
+distributed as a `.mxo`. Preserve upstream attribution in ported files, and
+resolve the relinking question before any public redistribution.
+
+Note also that doubletake's client-side FairPlay SAP raises the same
+DMCA/anti-circumvention-adjacent exposure discussed below for `playfair` — it
+is the same class of reverse-engineered authentication material, pointed in the
+opposite direction.
+
+See [`prototype/airplay-send-spike/FINDINGS.md`](prototype/airplay-send-spike/FINDINGS.md)
+for how this dependency was identified and validated.
+
 ## Practical consequence
 
 `crypto.c` (GPLv3) is a required, non-optional dependency of `raop.c`. A
