@@ -784,23 +784,30 @@ private:
     }
 
     // -----------------------------------------------------------------
-    // Credentials (JSON in the package's support folder)
+    // Credentials (stored under ~/Library/Application Support)
     //
     // Deliberately a plain file rather than the Keychain: Keychain access from
     // inside Max raises a system prompt, which is exactly the wrong thing to
     // happen mid-performance. These are AirPlay pairing keys for devices on the
     // local network, not account credentials.
+    //
+    // NOT stored in the Max package's own support/ folder, even though that is
+    // the conventional spot. The package is assembled into the CMake build
+    // directory, so `rm -rf build` -- an ordinary thing to do -- would silently
+    // discard the pairing and force the user back to reading a PIN off a
+    // television. Application Support is the macOS-correct location for state
+    // that must outlive the application bundle, and it survives a clean build.
     // -----------------------------------------------------------------
 
     std::string credentials_dir() {
         const char* home = getenv("HOME");
         std::string base = home ? home : ".";
-        return base + "/Documents/Max 9/Packages/jit.airplay/support";
+        return base + "/Library/Application Support/jit.airplay";
     }
 
-    // The package ships only an `externals` symlink, so `support/` may not
-    // exist yet on a fresh install; create it lazily rather than making the
-    // user do it (silently ignoring EEXIST and any race with another instance).
+    // Created lazily rather than making the user do it (silently ignoring
+    // EEXIST and any race with another instance). The parent directory always
+    // exists on macOS, so a single mkdir is enough.
     std::string credentials_path() {
         std::string dir = credentials_dir();
         ::mkdir(dir.c_str(), 0755);

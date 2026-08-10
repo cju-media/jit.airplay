@@ -123,14 +123,31 @@ cmake --build build
 
 Needs `libplist`, `openssl`, and `fdk-aac` from Homebrew (`brew install
 libplist openssl@3 fdk-aac`), plus **Go** (`brew install go`) for the send
-object's protocol bridge. Output lands in `build/externals/`.
+object's protocol bridge.
 
-Copy or symlink into a Max package, e.g.:
+The build assembles a complete Max package under `build/jit.airplay/`:
+
+```
+build/jit.airplay/
+  externals/            built .mxo files
+  patchers/  -> ../../patchers    (symlink, so edits are live)
+  package-info.json
+```
+
+That directory *is* the package, so linking it into Max is one symlink:
 
 ```bash
-mkdir -p ~/Documents/"Max 9"/Packages/jit.airplay
-ln -s "$(pwd)/build/externals" ~/Documents/"Max 9"/Packages/jit.airplay/externals
+ln -s "$(pwd)/build/jit.airplay" ~/Documents/"Max 9"/Packages/jit.airplay
 ```
+
+Nothing needs re-copying after a rebuild, and adding a `docs/`, `help/`,
+`extras/`, `media/` or `init/` folder to the repo picks it up automatically on
+the next configure.
+
+Pairing credentials are stored in `~/Library/Application Support/jit.airplay/`,
+deliberately *not* in the package's own `support/` folder - the package lives in
+the build directory, so `rm -rf build` would otherwise discard the pairing and
+force you back to reading a PIN off a television.
 
 Then **fully quit and relaunch Max** (it only loads an external's compiled
 code once per app launch) - and if this is the first time adding the
