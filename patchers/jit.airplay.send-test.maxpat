@@ -9,8 +9,19 @@
             "modernui": 1
         },
         "classnamespace": "box",
-        "rect": [ 134.0, 167.0, 900.0, 560.0 ],
+        "rect": [ 1519.0, 339.0, 900.0, 560.0 ],
         "boxes": [
+            {
+                "box": {
+                    "id": "obj-1",
+                    "maxclass": "newobj",
+                    "numinlets": 1,
+                    "numoutlets": 2,
+                    "outlettype": [ "jit_gl_texture", "" ],
+                    "patching_rect": [ 226.0, 352.0, 70.0, 22.0 ],
+                    "text": "jit.gl.texture"
+                }
+            },
             {
                 "box": {
                     "data": {
@@ -328,7 +339,7 @@
                     "numoutlets": 2,
                     "outlettype": [ "", "bang" ],
                     "parameter_enable": 0,
-                    "patching_rect": [ 30.0, 330.0, 60.0, 22.0 ]
+                    "patching_rect": [ 152.5, 329.0, 60.0, 22.0 ]
                 }
             },
             {
@@ -338,7 +349,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 100.0, 330.0, 50.0, 22.0 ],
+                    "patching_rect": [ 152.5, 355.0, 50.0, 22.0 ],
                     "text": "fps $1"
                 }
             }
@@ -443,6 +454,12 @@
             {
                 "patchline": {
                     "destination": [ "oSend", 0 ],
+                    "source": [ "obj-1", 0 ]
+                }
+            },
+            {
+                "patchline": {
+                    "destination": [ "obj-1", 0 ],
                     "source": [ "obj-4", 0 ]
                 }
             },
