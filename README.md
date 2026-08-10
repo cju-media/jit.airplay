@@ -121,6 +121,15 @@ cmake -B build
 cmake --build build
 ```
 
+`build` is a symlink to `build.nosync`, which is where the output actually
+lands. This repo lives under `~/Documents`, which iCloud Drive syncs, and
+iCloud's file provider races with CMake's rapid directory create/rename/delete
+- it resolves the conflict by leaving empty duplicate directories behind
+(`CMakeFiles 2`, `jit 2.airplay`, and so on, several per build). iCloud skips
+anything whose name ends in `.nosync`, so the real build directory is named
+that way and the `build` symlink keeps the usual commands working. To wipe the
+build, remove `build.nosync` (removing `build` only deletes the symlink).
+
 Needs `libplist`, `openssl`, and `fdk-aac` from Homebrew (`brew install
 libplist openssl@3 fdk-aac`), plus **Go** (`brew install go`) for the send
 object's protocol bridge.
