@@ -1,6 +1,6 @@
 # jit.airplay
 
-https://github.com/user-attachments/assets/d15375ec-0e6b-46f7-ac72-c028e9f2847f
+https://github.com/user-attachments/assets/5493334a-b633-4969-8edd-d4e45e00439b
 
 Two Max/MSP/Jitter externals for AirPlay screen mirroring, one in each
 direction:
